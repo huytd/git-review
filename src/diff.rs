@@ -8,7 +8,7 @@ use std::path::Path;
 use similar::{Algorithm, DiffTag, capture_diff_slices};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::git::{DIFF_ARGS, FileEntry, git};
+use crate::git::{DIFF_ARGS, FileEntry, MAX_UNTRACKED_BYTES, git};
 use crate::highlight::{Highlighter, LineStyles};
 
 const FULL_CONTEXT: &str = "-U1000000000";
@@ -59,7 +59,31 @@ pub fn load(top: &Path, mb: &str, e: &FileEntry, hl: &Highlighter) -> FileDiff {
     if e.binary {
         return FileDiff::with_message("Binary (or very large) file — no text preview");
     }
-    if e.untracked() {
+    if e.plain {
+        // A file outside the changeset (opened from a repo search): show the working
+        // tree content as plain context lines, no change highlighting.
+        let fp = top.join(&e.raw);
+        if let Ok(meta) = fs::metadata(&fp)
+            && meta.len() > MAX_UNTRACKED_BYTES
+        {
+            return FileDiff::with_message("File too large to preview");
+        }
+        match fs::read(&fp) {
+            Ok(data) => {
+                let text = String::from_utf8_lossy(&data);
+                let mut body: Vec<&str> = text.split('\n').collect();
+                if body.last() == Some(&"") {
+                    body.pop();
+                }
+                fd.lines = body
+                    .iter()
+                    .enumerate()
+                    .map(|(n, t)| DLine { kind: Kind::Ctx, old: n as u32 + 1, new: n as u32 + 1, text: clean(t) })
+                    .collect();
+            }
+            Err(err) => return FileDiff::with_message(format!("Couldn't read file: {err}")),
+        }
+    } else if e.untracked() {
         match fs::read(top.join(&e.raw)) {
             Ok(data) => {
                 let text = String::from_utf8_lossy(&data);

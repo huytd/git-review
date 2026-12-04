@@ -6,7 +6,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, ItemKind};
 use crate::diff::Kind;
@@ -104,7 +104,12 @@ impl Palette {
 
 pub fn render(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    let [top, main, foot] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(area);
+    // Repo-search panel: a bottom strip, a quarter of the screen, 5–12 rows.
+    let rg_h = if app.rg_open { ((area.height.saturating_sub(2)) / 4).clamp(5, 12).min(area.height.saturating_sub(6)) } else { 0 };
+    let [top, main, rg, foot] =
+        Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(rg_h), Constraint::Length(1)]).areas(area);
+    app.rg_area = rg;
+    app.rg_h = rg.height as usize;
     let tree_w = if app.show_tree { (main.width * 35 / 100).clamp(30, 60).min(main.width / 2) } else { 0 };
     let [left, right] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(tree_w)]).areas(main);
     let [title, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(left);
@@ -114,6 +119,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
     diff_body(buf, body, app);
     file_title(buf, title, app);
     tree(buf, right, app);
+    rg_panel(buf, rg, app);
     footer(buf, foot, app);
     if app.show_help {
         help(f, area, app);
@@ -155,6 +161,15 @@ fn header(buf: &mut Buffer, r: Rect, app: &App) {
 fn file_title(buf: &mut Buffer, r: Rect, app: &App) {
     let p = &app.palette;
     fill(buf, r, p.title);
+    if let Some(path) = &app.plain_cur {
+        let spans = vec![
+            Span::styled("   ", Style::default()),
+            Span::styled(path.clone(), Style::default().fg(p.text).add_modifier(Modifier::BOLD)),
+            Span::styled("   unchanged — not part of the diff", Style::default().fg(p.dim).add_modifier(Modifier::ITALIC)),
+        ];
+        buf.set_line(r.x, r.y, &Line::from(spans), r.width);
+        return;
+    }
     let Some(cur) = app.current else { return };
     let e = &app.repo.entries[cur];
     let dim = Style::default().fg(p.dim);
@@ -329,6 +344,21 @@ fn diff_body(buf: &mut Buffer, r: Rect, app: &mut App) {
     }
 }
 
+/// Truncate `s` to at most `width` terminal cells.
+fn trunc(s: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut w = 0usize;
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if w + cw > width.saturating_sub(1) {
+            break;
+        }
+        w += cw;
+        out.push(ch);
+    }
+    out
+}
+
 fn tree(buf: &mut Buffer, r: Rect, app: &mut App) {
     app.tree_area = Rect { x: r.x + 1, width: r.width.saturating_sub(1), ..r };
     if r.width == 0 {
@@ -394,6 +424,9 @@ fn tree(buf: &mut Buffer, r: Rect, app: &mut App) {
                         spans.push(Span::styled(format!(" -{}", e.deleted), Style::default().fg(p.red)));
                     }
                 }
+                if let Some((n, _)) = app.rg_info.get(&e.path) {
+                    spans.push(Span::styled(format!("  ⌕{n}"), Style::default().fg(p.yellow)));
+                }
                 Line::from(spans)
             }
         };
@@ -404,9 +437,104 @@ fn tree(buf: &mut Buffer, r: Rect, app: &mut App) {
     }
 }
 
+/// Repo-search results in the bottom panel. The focus state has to read at a
+/// glance: focused = accent frame, bright text, ▸ cursor marker; unfocused =
+/// dim frame, muted text, and only a faint tint on the cursor row.
+fn rg_panel(buf: &mut Buffer, r: Rect, app: &mut App) {
+    if r.height == 0 || r.width < 4 {
+        return;
+    }
+    let p = app.palette.clone();
+    let focus = app.rg_focus;
+    let w = r.width as usize;
+    let dim = Style::default().fg(p.dim);
+    let border = Style::default().fg(if focus { p.accent } else { p.dim });
+
+    // Top border doubles as the query status line; bottom border closes the box.
+    let title = if app.rg_input.is_empty() {
+        " ⌕ repo search ".to_string()
+    } else if app.rg_running {
+        format!(" ⌕ {} — searching… ", app.rg_input)
+    } else if app.rg_hits.is_empty() {
+        format!(" ⌕ {} — no matches ", app.rg_input)
+    } else {
+        format!(" ⌕ {} — {} matches ", app.rg_input, app.rg_hits.len())
+    };
+    let hint = if focus { " ↑↓ move · Enter open · Esc close " } else { " Tab or \\ to focus " };
+    let left = format!("┌─{title}");
+    let right = format!("{hint}─┐");
+    if left.width() + right.width() < w {
+        let dashes = "─".repeat(w - left.width() - right.width());
+        buf.set_stringn(r.x, r.y, format!("{left}{dashes}{right}"), w, border);
+    } else {
+        buf.set_stringn(r.x, r.y, format!("┌{}┐", "─".repeat(w - 2)), w, border);
+    }
+    if r.height > 2 {
+        buf.set_stringn(r.x, r.y + r.height - 1, format!("└{}┘", "─".repeat(w - 2)), w, border);
+        for y in r.y + 1..r.y + r.height - 1 {
+            buf.set_string(r.x, y, "│", border);
+            buf.set_string(r.x + r.width - 1, y, "│", border);
+        }
+    }
+
+    // Result rows between the borders; keep the cursor visible.
+    let inner_w = w.saturating_sub(2);
+    let vis = r.height.saturating_sub(2).max(1) as usize;
+    if app.rg_cursor < app.rg_offset {
+        app.rg_offset = app.rg_cursor;
+    } else if app.rg_cursor >= app.rg_offset + vis {
+        app.rg_offset = app.rg_cursor + 1 - vis;
+    }
+    for row in 0..vis {
+        let y = r.y + 1 + row as u16;
+        if y >= r.y + r.height - 1 {
+            break;
+        }
+        let hi = app.rg_offset + row;
+        let Some(hit) = app.rg_hits.get(hi) else { break };
+        let changed = app.rg_info.get(&hit.path).is_some_and(|(_, c)| *c);
+        let is_cur = hi == app.rg_cursor;
+        if is_cur {
+            let bg = if focus { p.sel } else { p.panel };
+            buf.set_style(Rect { x: r.x + 1, y, width: inner_w as u16, height: 1 }, Style::default().bg(bg));
+        }
+        let loc = format!("{}:{}", trunc(&hit.path, inner_w.saturating_sub(18).max(4)), hit.line);
+        let line = Line::from(vec![
+            Span::styled(if is_cur && focus { "▸ " } else { "   " }, if focus { Style::default().fg(p.accent) } else { dim }),
+            Span::styled(
+                format!("{loc:<16}"),
+                if changed && focus {
+                    Style::default().fg(p.dir).add_modifier(Modifier::BOLD)
+                } else {
+                    dim
+                },
+            ),
+            Span::styled(trunc(hit.text.trim_start(), inner_w.saturating_sub(18).max(4)), if changed && focus {
+                Style::default().fg(p.text)
+            } else {
+                dim
+            }),
+            if changed { Span::raw(" ") } else { Span::styled(" · unchanged", dim) },
+        ]);
+        buf.set_line(r.x + 1, y, &line, inner_w as u16);
+    }
+}
+
 fn footer(buf: &mut Buffer, r: Rect, app: &App) {
     let p = &app.palette;
     fill(buf, r, p.panel);
+    if app.rg_open && app.rg_focus {
+        let key = Style::default().fg(p.accent).add_modifier(Modifier::BOLD);
+        let spans = vec![
+            Span::styled(" ", Style::default()),
+            Span::styled("\\", key),
+            Span::styled(app.rg_input.clone(), Style::default().fg(p.text)),
+            Span::styled("▏", Style::default().fg(p.dim)),
+            Span::styled("  ↑↓ move   Enter open   Tab focus diff   Esc close", Style::default().fg(p.dim)),
+        ];
+        buf.set_line(r.x, r.y, &Line::from(spans), r.width);
+        return;
+    }
     if app.searching {
         let key = Style::default().fg(p.accent).add_modifier(Modifier::BOLD);
         let mut spans = vec![
@@ -431,19 +559,24 @@ fn footer(buf: &mut Buffer, r: Rect, app: &App) {
     let key = Style::default().fg(p.accent).add_modifier(Modifier::BOLD);
     let txt = Style::default().fg(p.text);
     let mut spans = vec![Span::raw(" ")];
-    for (k, d) in [
+    let mut binds: Vec<(&str, &str)> = vec![
         ("q", "quit"),
         ("]/[", "file"),
         ("n/p", "change"),
         ("/", "search"),
+        ("\\", "search repo"),
         (",", "next match"),
         ("j/k", "scroll"),
         ("v", "viewed"),
         ("e", "edit"),
         ("r", "reload"),
         ("t", "tree"),
-        ("?", "help"),
-    ] {
+    ];
+    if app.rg_open {
+        binds.push(("Tab", "search panel"));
+    }
+    binds.push(("?", "help"));
+    for (k, d) in binds {
         spans.push(Span::styled(k, key));
         spans.push(Span::styled(format!(" {d}   "), txt));
     }
@@ -458,6 +591,9 @@ fn help(f: &mut Frame, area: Rect, app: &App) {
         ("] [", "next / previous file"),
         ("n p", "next / previous change (continues across files)"),
         ("/", "search: matches highlight as you type, Enter jumps to the next one"),
+        ("\\", "repo search panel (ripgrep): type to filter"),
+        ("  in panel", "↑↓ move, Enter opens a hit (unchanged files read-only)"),
+        ("Tab", "toggle focus: search panel ↔ diff pane"),
         (",", "jump to the next search match"),
         ("j k", "scroll one line"),
         ("d u  ^d ^u", "half page down / up"),

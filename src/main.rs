@@ -9,6 +9,7 @@ mod diff;
 mod git;
 mod highlight;
 mod loader;
+mod search;
 mod ui;
 
 use std::io::stdout;
@@ -153,6 +154,9 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
         }
         while let Ok(m) = app.loader.rx.try_recv() {
             app.on_loaded(m);
+        }
+        while let Ok(h) = app.searcher.rx.try_recv() {
+            app.on_hits(h);
         }
         if let Some((path, line)) = app.edit_request.take() {
             if let Err(e) = run_editor(terminal, &path, line) {

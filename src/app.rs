@@ -9,10 +9,14 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 use ratatui::layout::Rect;
 
 use crate::diff::FileDiff;
-use crate::git::Repo;
+use crate::git::{FileEntry, Repo};
 use crate::highlight::Highlighter;
 use crate::loader::{Loaded, Loader, Req};
+use crate::search::{Hits, SearchHit, Searcher};
 use crate::ui::Palette;
+
+/// Sentinel entry index for plain views of files outside the changeset.
+const PLAIN_IDX: usize = usize::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum At {
@@ -70,6 +74,30 @@ pub struct App {
     /// Line index of the match we last jumped to, if any.
     pub match_line: Option<usize>,
 
+    // repo search (`\`, ripgrep) — bottom panel
+    /// Panel is visible at the bottom.
+    pub rg_open: bool,
+    /// Keyboard focus is on the panel (vs the main diff pane).
+    pub rg_focus: bool,
+    pub rg_input: String,
+    pub rg_query: String,
+    pub rg_hits: Vec<SearchHit>,
+    /// path → (hit count, is a changed file), rebuilt when results arrive.
+    pub rg_info: HashMap<String, (usize, bool)>,
+    pub rg_running: bool,
+    pub rg_cursor: usize,
+    pub rg_offset: usize,
+    /// Filled in by the renderer: panel area and row count.
+    pub rg_area: Rect,
+    pub rg_h: usize,
+    rg_gen: u64,
+    pub searcher: Searcher,
+    /// Working-tree file shown outside the changeset (see PLAIN_IDX).
+    pub plain_cur: Option<String>,
+    plain_pending: bool,
+    /// Working-tree line number to scroll to once the next file finishes loading.
+    jump_line: Option<u32>,
+
     pub status: Option<(String, Instant)>,
     pub show_help: bool,
     pub quit: bool,
@@ -109,6 +137,22 @@ impl App {
             query: String::new(),
             matches: vec![],
             match_line: None,
+            rg_open: false,
+            rg_focus: false,
+            rg_input: String::new(),
+            rg_query: String::new(),
+            rg_hits: vec![],
+            rg_info: HashMap::new(),
+            rg_running: false,
+            rg_cursor: 0,
+            rg_offset: 0,
+            rg_area: Rect::default(),
+            rg_h: 0,
+            rg_gen: 0,
+            searcher: Searcher::new(),
+            plain_cur: None,
+            plain_pending: false,
+            jump_line: None,
             status: None,
             show_help: false,
             quit: false,
@@ -130,7 +174,7 @@ impl App {
     }
 
     pub fn loading(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.plain_pending
     }
 
     pub fn notify(&mut self, msg: impl Into<String>) {
@@ -329,6 +373,20 @@ impl App {
         self.scroll_x = 0;
         self.fd = fd;
         self.clamp_scroll();
+        if let Some(n) = self.jump_line.take()
+            && let Some(row) = self.fd.lines.iter().position(|l| l.new == n)
+        {
+            // Arrived from a repo-search hit: highlight the query and center the line.
+            self.query = self.rg_query.clone();
+            self.refresh_matches();
+            self.scroll_y = row.saturating_sub(self.view_h / 3);
+            self.clamp_scroll();
+            if self.matches.binary_search(&row).is_ok() {
+                self.match_line = Some(row);
+            }
+            return;
+        }
+        self.jump_line = None;
         self.refresh_matches();
         self.prefetch_neighbours();
     }
@@ -349,12 +407,112 @@ impl App {
         if m.generation != self.repo.generation {
             return;
         }
-        self.cache.insert(m.path, m.fd.clone());
+        self.cache.insert(m.path.clone(), m.fd.clone());
+        if self.plain_pending && m.idx == PLAIN_IDX && self.plain_cur.as_deref() == Some(m.path.as_str()) {
+            self.plain_pending = false;
+            self.current = None;
+            self.show(m.fd, At::First, None);
+            return;
+        }
         if let Some((idx, at, y)) = self.pending
             && idx == m.idx && self.current == Some(idx) {
                 self.pending = None;
                 self.show(m.fd, at, y);
             }
+    }
+
+    // ── repo search (`\`) ─────────────────────────────────────────────────
+    /// Queue the current input as a live query; the worker keeps only the latest.
+    fn rg_fire(&mut self) {
+        self.rg_gen += 1;
+        self.rg_query = self.rg_input.clone();
+        self.rg_running = !self.rg_input.is_empty();
+        if self.rg_input.is_empty() {
+            self.rg_hits.clear();
+            self.rg_info.clear();
+            self.rg_cursor = 0;
+            self.rg_offset = 0;
+        }
+        self.searcher.request(self.rg_gen, self.rg_input.clone(), self.repo.top.clone());
+    }
+
+    pub fn on_hits(&mut self, h: Hits) {
+        if h.generation != self.rg_gen {
+            return;
+        }
+        self.rg_running = false;
+        if let Some(e) = h.err {
+            self.notify(e);
+        }
+        let mut info: HashMap<String, (usize, bool)> = HashMap::new();
+        for hit in &h.hits {
+            info.entry(hit.path.clone()).or_insert((0, false)).0 += 1;
+        }
+        for (path, c) in info.iter_mut() {
+            c.1 = self.repo.entries.iter().any(|e| &e.path == path);
+        }
+        self.rg_info = info;
+        self.rg_hits = h.hits;
+        self.rg_cursor = self.rg_cursor.min(self.rg_hits.len().saturating_sub(1));
+        self.rg_offset = self.rg_offset.min(self.rg_hits.len().saturating_sub(1));
+    }
+
+    fn move_rg(&mut self, step: isize) {
+        if self.rg_hits.is_empty() {
+            return;
+        }
+        let h = self.rg_hits.len() as isize;
+        self.rg_cursor = (self.rg_cursor as isize + step).clamp(0, h - 1) as usize;
+        // Keep the cursor visible; top and bottom borders take one row each.
+        let vis = self.rg_h.saturating_sub(2).max(1) as isize;
+        if self.rg_cursor < self.rg_offset {
+            self.rg_offset = self.rg_cursor;
+        } else if self.rg_cursor >= self.rg_offset + vis as usize {
+            self.rg_offset = self.rg_cursor + 1 - vis as usize;
+        }
+    }
+
+    /// Open the hit under the cursor: changed files in the diff, unchanged ones plain.
+    /// The panel stays open; focus moves to the main pane (Tab returns it).
+    fn rg_jump(&mut self) {
+        let Some(hit) = self.rg_hits.get(self.rg_cursor).cloned() else { return };
+        self.rg_focus = false;
+        self.jump_line = Some(hit.line);
+        if let Some(idx) = self.repo.entries.iter().position(|e| e.path == hit.path) {
+            self.plain_cur = None;
+            self.plain_pending = false;
+            self.open(idx, At::First, None);
+            self.reveal(idx);
+            return;
+        }
+        self.current = None;
+        self.pending = None;
+        self.active = None;
+        self.plain_cur = Some(hit.path.clone());
+        self.plain_pending = true;
+        self.fd = Arc::new(FileDiff::with_message("Loading…"));
+        self.loader.request(self.req_plain(&hit.path));
+        self.notify(format!("{} is not part of the changes", hit.path));
+    }
+
+    fn req_plain(&self, path: &str) -> Req {
+        Req {
+            generation: self.repo.generation,
+            idx: PLAIN_IDX,
+            entry: FileEntry {
+                path: path.to_string(),
+                raw: std::ffi::OsString::from(path),
+                old_path: None,
+                old_raw: None,
+                status: ' ',
+                added: 0,
+                deleted: 0,
+                binary: false,
+                plain: true,
+            },
+            top: self.repo.top.clone(),
+            mb: self.repo.mb.clone(),
+        }
     }
 
     // ── scrolling & change navigation ─────────────────────────────────────────
@@ -493,13 +651,20 @@ impl App {
             return;
         }
         self.cache.clear();
+        self.plain_cur = None;
+        self.plain_pending = false;
         self.build_tree(keep, Some(y));
         self.notify("Reloaded");
     }
 
     fn request_edit(&mut self) {
-        let Some(cur) = self.current else { return };
-        let path = self.repo.top.join(&self.repo.entries[cur].raw);
+        let path = match &self.plain_cur {
+            Some(p) => self.repo.top.join(p),
+            None => {
+                let Some(cur) = self.current else { return };
+                self.repo.top.join(&self.repo.entries[cur].raw)
+            }
+        };
         if !path.exists() {
             self.notify("File was deleted — nothing to edit");
             return;
@@ -514,6 +679,8 @@ impl App {
             Event::Mouse(m) => {
                 let in_rect = |r: Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
                 match m.kind {
+                    MouseEventKind::ScrollDown if in_rect(self.rg_area) => self.move_rg(3),
+                    MouseEventKind::ScrollUp if in_rect(self.rg_area) => self.move_rg(-3),
                     MouseEventKind::ScrollDown if in_rect(self.tree_area) => {
                         let max = self.rows.len().saturating_sub(self.tree_h);
                         self.tree_offset = (self.tree_offset + 3).min(max);
@@ -525,6 +692,13 @@ impl App {
                     MouseEventKind::ScrollUp => self.scroll_by(-3),
                     MouseEventKind::ScrollRight => self.hscroll_by(4),
                     MouseEventKind::ScrollLeft => self.hscroll_by(-4),
+                    MouseEventKind::Down(MouseButton::Left) if in_rect(self.rg_area) => {
+                        let row = self.rg_offset + (m.row - self.rg_area.y).saturating_sub(1) as usize;
+                        if row < self.rg_hits.len() {
+                            self.rg_cursor = row;
+                            self.rg_focus = true;
+                        }
+                    }
                     MouseEventKind::Down(MouseButton::Left) if in_rect(self.tree_area) => {
                         let row = self.tree_offset + (m.row - self.tree_area.y) as usize;
                         if row < self.rows.len() {
@@ -549,6 +723,34 @@ impl App {
             if !matches!(k.code, KeyCode::Char('q')) {
                 return;
             }
+        }
+        if self.rg_open && self.rg_focus {
+            match k.code {
+                KeyCode::Esc => {
+                    self.rg_open = false;
+                    self.rg_focus = false;
+                }
+                KeyCode::Tab => self.rg_focus = false,
+                KeyCode::Enter => self.rg_jump(),
+                KeyCode::Down => self.move_rg(1),
+                KeyCode::Up => self.move_rg(-1),
+                KeyCode::PageDown => self.move_rg(self.rg_h.saturating_sub(2).max(1) as isize),
+                KeyCode::PageUp => self.move_rg(-(self.rg_h.saturating_sub(2).max(1) as isize)),
+                KeyCode::Backspace => {
+                    self.rg_input.pop();
+                    self.rg_fire();
+                }
+                KeyCode::Char('u') if ctrl => {
+                    self.rg_input.clear();
+                    self.rg_fire();
+                }
+                KeyCode::Char(c) => {
+                    self.rg_input.push(c);
+                    self.rg_fire();
+                }
+                _ => {}
+            }
+            return;
         }
         if self.searching {
             match k.code {
@@ -607,6 +809,20 @@ impl App {
                 self.searching = true;
                 self.search_input.clear();
             }
+            KeyCode::Char('\\') => {
+                if !self.rg_open {
+                    self.rg_cursor = 0;
+                    self.rg_offset = 0;
+                    self.rg_open = true;
+                    self.rg_fire();
+                }
+                self.rg_focus = true;
+            }
+            KeyCode::Tab => {
+                if self.rg_open {
+                    self.rg_focus = true;
+                }
+            }
             KeyCode::Char(',') => self.search_next(),
             KeyCode::Char('v') => self.toggle_viewed(),
             KeyCode::Char('e') => self.request_edit(),
@@ -639,5 +855,197 @@ impl App {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::highlight::{DEFAULT_DARK_THEME, Highlighter, load_theme};
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::Mutex;
+
+    /// Repo-scoped tests chdir into a temp repo; this keeps them from racing each other.
+    static CWD_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A fresh repo on `main` with one committed-then-modified file and one
+    /// untouched file, both containing "needle" in the working tree.
+    fn temp_repo(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("git-review-app-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("changed.rs"), "fn main() {\n    println!(\"old\");\n}\n").unwrap();
+        std::fs::write(dir.join("untouched.rs"), "// needle here\nlet x = 1;\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+        std::fs::write(dir.join("changed.rs"), "fn main() {\n    println!(\"new\"); // needle\n}\n").unwrap();
+        dir
+    }
+
+    fn run_in_repo<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+        let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir).unwrap();
+        let r = f();
+        std::env::set_current_dir(old).unwrap();
+        r
+    }
+
+    fn test_app() -> App {
+        let repo = Repo::open(None).unwrap();
+        let hl = Arc::new(Highlighter::new(load_theme(DEFAULT_DARK_THEME).unwrap()));
+        App::new(repo, hl, Palette::dark())
+    }
+
+    fn key(c: char) -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+    }
+    fn special(code: KeyCode, mods: KeyModifiers) -> Event {
+        Event::Key(KeyEvent::new(code, mods))
+    }
+    fn enter() -> Event {
+        special(KeyCode::Enter, KeyModifiers::NONE)
+    }
+
+    /// Drain loader + searcher channels until `done` holds (or we time out).
+    fn wait_until(app: &mut App, mut done: impl FnMut(&mut App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !done(app) && Instant::now() < deadline {
+            let mut progress = false;
+            while let Ok(h) = app.searcher.rx.recv_timeout(Duration::from_millis(50)) {
+                app.on_hits(h);
+                progress = true;
+            }
+            while let Ok(m) = app.loader.rx.recv_timeout(Duration::from_millis(50)) {
+                app.on_loaded(m);
+                progress = true;
+            }
+            if !progress {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(done(app), "timed out waiting for async work");
+    }
+
+    #[test]
+    fn repo_search_end_to_end() {
+        let dir = temp_repo("e2e");
+        run_in_repo(&dir, || {
+            let mut app = test_app();
+            app.view_h = 24;
+            app.rg_h = 10;
+
+            // ── open the panel + live query via key events ──
+            app.handle_event(key('\\'));
+            assert!(app.rg_open && app.rg_focus);
+            for c in "NEEDLE".chars() {
+                app.handle_event(key(c));
+            }
+            assert_eq!(app.rg_input, "NEEDLE");
+            assert_eq!(app.rg_query, "NEEDLE");
+            wait_until(&mut app, |a| !a.rg_running);
+
+            // both files match; one is changed, one is not
+            assert_eq!(app.rg_hits.len(), 2);
+            assert_eq!(app.rg_info["changed.rs"], (1, true));
+            assert_eq!(app.rg_info["untouched.rs"], (1, false));
+
+            // ── jump to the changed file: opens its diff at the hit line ──
+            let pos = app.rg_hits.iter().position(|h| h.path == "changed.rs").unwrap();
+            app.rg_cursor = pos;
+            app.handle_event(enter());
+            assert!(app.rg_open, "panel stays open after a jump");
+            assert!(!app.rg_focus, "focus moved to the diff pane");
+            assert_eq!(app.current, Some(0));
+            assert_eq!(app.plain_cur, None);
+            wait_until(&mut app, |a| !a.loading());
+            assert_eq!(app.jump_line, None, "jump target consumed");
+            assert_eq!(app.query, "NEEDLE");
+            let row = app.fd.lines.iter().position(|l| l.text.contains("needle")).unwrap();
+            assert_eq!(app.match_line, Some(row));
+            assert!(app.is_match(row));
+
+            // ── Tab returns focus to the panel; jump to the unchanged file ──
+            app.handle_event(special(KeyCode::Tab, KeyModifiers::NONE));
+            assert!(app.rg_focus);
+            let pos = app.rg_hits.iter().position(|h| h.path == "untouched.rs").unwrap();
+            app.rg_cursor = pos;
+            app.handle_event(enter());
+            assert!(!app.rg_focus);
+            assert_eq!(app.current, None);
+            assert_eq!(app.plain_cur.as_deref(), Some("untouched.rs"));
+            wait_until(&mut app, |a| !a.loading());
+            assert!(app.fd.lines.iter().all(|l| l.kind == crate::diff::Kind::Ctx));
+            assert_eq!(app.fd.lines[0].text, "// needle here");
+            assert_eq!(app.fd.lines[0].new, 1);
+            assert_eq!(app.match_line, Some(0), "scrolled to and marked the hit");
+
+            // editor request works from the plain view too
+            app.request_edit();
+            let (path, line) = app.edit_request.take().unwrap();
+            // macOS: temp_dir goes through a /var → /private/var symlink that git resolves
+            assert_eq!(fs::canonicalize(&path).unwrap(), fs::canonicalize(dir.join("untouched.rs")).unwrap());
+            assert_eq!(line, 1);
+
+            // ── while unfocused, normal keys drive the diff, not the query ──
+            app.handle_event(key('j'));
+            assert_eq!(app.rg_input, "NEEDLE", "typing must not reach the query while unfocused");
+
+            // ── Esc closes the panel; a stale generation is ignored ──
+            app.handle_event(special(KeyCode::Tab, KeyModifiers::NONE));
+            app.handle_event(special(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(!app.rg_open && !app.rg_focus);
+            app.handle_event(key('\\'));
+            assert!(app.rg_open && app.rg_focus);
+
+            let stale = crate::search::Hits { generation: app.rg_gen + 99, err: None, hits: vec![] };
+            let before = app.rg_hits.len();
+            app.on_hits(stale);
+            assert_eq!(app.rg_hits.len(), before, "stale results dropped");
+
+            // clearing the query empties the results
+            app.handle_event(special(KeyCode::Char('u'), KeyModifiers::CONTROL));
+            assert!(app.rg_input.is_empty());
+            assert!(app.rg_hits.is_empty());
+            assert!(app.rg_info.is_empty());
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rg_fire_query_lifecycle() {
+        // Pure state checks; no worker round-trip needed.
+        let dir = temp_repo("fire");
+        run_in_repo(&dir, || {
+            let mut app = test_app();
+            app.handle_event(key('\\'));
+            assert!(app.rg_open && app.rg_focus);
+            app.rg_input = "first".into();
+            let g1 = app.rg_gen;
+            app.rg_fire();
+            app.rg_input = "second".into();
+            app.rg_fire();
+            assert!(app.rg_gen > g1);
+            assert_eq!(app.rg_query, "second");
+            assert!(app.rg_running);
+            // empty query cancels: nothing runs, results clear
+            app.rg_input.clear();
+            app.rg_fire();
+            assert!(!app.rg_running);
+            assert!(app.rg_hits.is_empty());
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -77,6 +77,8 @@ pub struct FileEntry {
     pub added: usize,
     pub deleted: usize,
     pub binary: bool,
+    /// True for files opened outside the changeset (repo search hits on unchanged files).
+    pub plain: bool,
 }
 
 impl FileEntry {
@@ -90,6 +92,7 @@ impl FileEntry {
             added: 0,
             deleted: 0,
             binary: false,
+            plain: false,
         }
     }
 
