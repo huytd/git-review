@@ -184,6 +184,19 @@ fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, style: Style) -> u16 {
     buf.set_stringn(x, y, s, usize::MAX, style).0
 }
 
+/// Byte offsets where `q` occurs in `text`, case-insensitively.
+fn match_ranges(text: &str, q: &str) -> Vec<(usize, usize)> {
+    let (t, q) = (text.to_lowercase(), q.to_lowercase());
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(p) = t[from..].find(&q) {
+        let (s, e) = (from + p, from + p + q.len());
+        out.push((s, e));
+        from = e.max(s + 1);
+    }
+    out
+}
+
 fn diff_body(buf: &mut Buffer, r: Rect, app: &mut App) {
     let p = app.palette.clone();
     app.diff_area = r;
@@ -204,6 +217,7 @@ fn diff_body(buf: &mut Buffer, r: Rect, app: &mut App) {
 
     let active = app.active.and_then(|a| Some((*fd.hunks.get(a)?, *fd.hunk_ends.get(a)?)));
     let (sx, code_w) = (app.scroll_x, app.code_w);
+    let (searching, ql) = (!app.query.is_empty(), app.query.to_lowercase());
     for row in 0..r.height {
         let i = app.scroll_y + row as usize;
         let Some(l) = fd.lines.get(i) else { break };
@@ -233,7 +247,15 @@ fn diff_body(buf: &mut Buffer, r: Rect, app: &mut App) {
         };
         x = put(buf, x, y, mark, gst.fg(mark_fg).add_modifier(Modifier::BOLD));
         let is_active = active.is_some_and(|(s, e)| i >= s && i <= e);
-        put(buf, x, y, if is_active { "▌" } else { " " }, base.fg(p.accent));
+        let is_hit = searching && app.is_match(i);
+        let is_cur = app.match_line == Some(i);
+        let (bar, bar_fg) = match (is_active, is_cur, is_hit) {
+            (true, _, _) => ("▌", p.accent),
+            (false, true, _) => ("▌", p.magenta),
+            (false, _, true) => ("▌", p.yellow),
+            _ => (" ", p.accent),
+        };
+        put(buf, x, y, bar, base.fg(bar_fg));
         let x0 = r.x + gutter_w;
 
         // code: merge syntax runs with word-diff ranges into styled segments
@@ -256,6 +278,11 @@ fn diff_body(buf: &mut Buffer, r: Rect, app: &mut App) {
                 cuts.push(b.min(text.len()));
             }
         }
+        let hits = if searching { match_ranges(text, &app.query) } else { vec![] };
+        for &(a, b) in &hits {
+            cuts.push(a.min(text.len()));
+            cuts.push(b.min(text.len()));
+        }
         cuts.sort_unstable();
         cuts.dedup();
 
@@ -277,6 +304,10 @@ fn diff_body(buf: &mut Buffer, r: Rect, app: &mut App) {
                 (_, _, Some(c)) => st.bg(c),
                 _ => st,
             };
+            let in_hit = hits.iter().any(|&(s, e)| a >= s && a < e) && text[a..].to_lowercase().starts_with(&ql);
+            if in_hit {
+                st = st.bg(if is_cur { p.accent } else { p.sel });
+            }
             for ch in text[a..b].chars() {
                 let cw = ch.width().unwrap_or(0);
                 if cw == 0 {
@@ -376,6 +407,23 @@ fn tree(buf: &mut Buffer, r: Rect, app: &mut App) {
 fn footer(buf: &mut Buffer, r: Rect, app: &App) {
     let p = &app.palette;
     fill(buf, r, p.panel);
+    if app.searching {
+        let key = Style::default().fg(p.accent).add_modifier(Modifier::BOLD);
+        let mut spans = vec![
+            Span::styled(" /", key),
+            Span::styled(app.search_input.clone(), Style::default().fg(p.text)),
+            Span::styled("▏", Style::default().fg(p.dim)),
+        ];
+        if app.query.is_empty() {
+            spans.push(Span::styled(" type to search, Enter to jump, Esc to cancel", Style::default().fg(p.dim)));
+        } else if app.matches.is_empty() {
+            spans.push(Span::styled(" no matches", Style::default().fg(p.red)));
+        } else {
+            spans.push(Span::styled(format!(" {} matches", app.matches.len()), Style::default().fg(p.green)));
+        }
+        buf.set_line(r.x, r.y, &Line::from(spans), r.width);
+        return;
+    }
     if let Some(msg) = app.status_text() {
         buf.set_line(r.x, r.y, &Line::from(Span::styled(format!(" {msg}"), Style::default().fg(p.accent))), r.width);
         return;
@@ -387,6 +435,8 @@ fn footer(buf: &mut Buffer, r: Rect, app: &App) {
         ("q", "quit"),
         ("]/[", "file"),
         ("n/p", "change"),
+        ("/", "search"),
+        (",", "next match"),
         ("j/k", "scroll"),
         ("v", "viewed"),
         ("e", "edit"),
@@ -407,6 +457,8 @@ fn help(f: &mut Frame, area: Rect, app: &App) {
         ("← →  Enter", "collapse / expand folders"),
         ("] [", "next / previous file"),
         ("n p", "next / previous change (continues across files)"),
+        ("/", "search: matches highlight as you type, Enter jumps to the next one"),
+        (",", "jump to the next search match"),
         ("j k", "scroll one line"),
         ("d u  ^d ^u", "half page down / up"),
         ("f b  Space", "page down / up"),
@@ -436,4 +488,16 @@ fn help(f: &mut Frame, area: Rect, app: &App) {
         .title(" keys ")
         .style(Style::default().bg(p.title).fg(p.dim));
     f.render_widget(Paragraph::new(lines).block(block), r);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_ranges_is_case_insensitive() {
+        assert_eq!(match_ranges("foo Foo FOOo", "foo"), vec![(0, 3), (4, 7), (8, 11)]);
+        assert_eq!(match_ranges("abc", "z"), vec![]);
+        assert_eq!(match_ranges("", "a"), vec![]);
+    }
 }

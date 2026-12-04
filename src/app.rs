@@ -62,6 +62,14 @@ pub struct App {
     pub diff_area: Rect,
     pub tree_area: Rect,
 
+    // search
+    pub searching: bool,
+    pub search_input: String,
+    pub query: String,
+    pub matches: Vec<usize>,
+    /// Line index of the match we last jumped to, if any.
+    pub match_line: Option<usize>,
+
     pub status: Option<(String, Instant)>,
     pub show_help: bool,
     pub quit: bool,
@@ -96,6 +104,11 @@ impl App {
             tree_h: 20,
             diff_area: Rect::default(),
             tree_area: Rect::default(),
+            searching: false,
+            search_input: String::new(),
+            query: String::new(),
+            matches: vec![],
+            match_line: None,
             status: None,
             show_help: false,
             quit: false,
@@ -316,6 +329,7 @@ impl App {
         self.scroll_x = 0;
         self.fd = fd;
         self.clamp_scroll();
+        self.refresh_matches();
         self.prefetch_neighbours();
     }
 
@@ -410,6 +424,45 @@ impl App {
         self.fd.lines.iter().skip(self.scroll_y).find(|l| l.new > 0).map(|l| l.new).unwrap_or(1)
     }
 
+    // ── search ────────────────────────────────────────────────────────────────
+    pub fn is_match(&self, line: usize) -> bool {
+        self.matches.binary_search(&line).is_ok()
+    }
+
+    /// Recompute matching line indices for the current query in the current file.
+    fn refresh_matches(&mut self) {
+        let (q, fd) = (self.query.to_lowercase(), self.fd.clone());
+        self.match_line = None;
+        self.matches = if q.is_empty() {
+            vec![]
+        } else {
+            fd.lines.iter().enumerate().filter(|(_, l)| l.text.to_lowercase().contains(&q)).map(|(i, _)| i).collect()
+        };
+    }
+
+    fn search_live(&mut self) {
+        self.query = self.search_input.clone();
+        self.refresh_matches();
+    }
+
+    /// Jump to the next match after the current one, wrapping to the first at the end.
+    fn search_next(&mut self) {
+        if self.matches.is_empty() {
+            self.notify(if self.query.is_empty() { "No query" } else { "No matches" });
+            return;
+        }
+        // Cycle from the current match; on the first jump, start below the viewport.
+        let k = match self.match_line {
+            Some(ml) => self.matches.iter().position(|&m| m > ml).unwrap_or(0),
+            None => self.matches.iter().position(|&m| m >= self.scroll_y.saturating_add(1)).unwrap_or(0),
+        };
+        let line = self.matches[k];
+        self.match_line = Some(line);
+        self.scroll_y = line.saturating_sub(self.view_h / 3);
+        self.clamp_scroll();
+        self.notify(format!("{}/{} matches for '{}'", k + 1, self.matches.len(), self.query));
+    }
+
     // ── actions ───────────────────────────────────────────────────────────────
     fn toggle_viewed(&mut self) {
         let Some(cur) = self.current else { return };
@@ -497,6 +550,27 @@ impl App {
                 return;
             }
         }
+        if self.searching {
+            match k.code {
+                KeyCode::Esc => self.searching = false,
+                KeyCode::Enter => {
+                    self.searching = false;
+                    if !self.search_input.is_empty() {
+                        self.search_next();
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.search_input.pop();
+                    self.search_live();
+                }
+                KeyCode::Char(c) => {
+                    self.search_input.push(c);
+                    self.search_live();
+                }
+                _ => {}
+            }
+            return;
+        }
         let half = (self.view_h / 2).max(1) as isize;
         let page = self.view_h.saturating_sub(2).max(1) as isize;
         match k.code {
@@ -529,6 +603,11 @@ impl App {
             KeyCode::Char('h') => self.hscroll_by(-8),
             KeyCode::Char('l') => self.hscroll_by(8),
             KeyCode::Char('0') => self.scroll_x = 0,
+            KeyCode::Char('/') => {
+                self.searching = true;
+                self.search_input.clear();
+            }
+            KeyCode::Char(',') => self.search_next(),
             KeyCode::Char('v') => self.toggle_viewed(),
             KeyCode::Char('e') => self.request_edit(),
             KeyCode::Char('r') => self.reload(),
