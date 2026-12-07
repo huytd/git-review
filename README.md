@@ -46,9 +46,21 @@ The mouse wheel scrolls whichever pane the pointer is over. Clicking a tree row 
 
 Viewed marks are stored per branch in `.git/git-review/viewed.json`. Each mark is tied to the file's size and modification time, so it clears itself when the file changes again.
 
+## VS Code extension
+
+There is also a native VS Code extension in [`vscode/`](vscode/README.md) that brings the same review to the editor:
+
+- **Branch Changes** tree view: everything `merge-base(base, HEAD)` differs from your working tree — commits + staged + unstaged + untracked.
+- **Branch Commits** tree view: the branch's commits, each expandable to its changed files.
+- Clicking a file opens VS Code's native diff editor (merge-base version ⇄ working tree, with word-level highlighting); deleted files diff against an empty pane.
+- Viewed marks live in the same `.git/git-review/viewed.json` as the TUI, so the two tools share state.
+
+To try it: open the `vscode/` folder in VS Code and press `F5` (or `npm run package` to build a `.vsix`).
+
 ## Layout
 
 ```
+vscode/         VS Code extension (TypeScript, zero runtime deps)
 src/
   main.rs       CLI parsing, terminal setup, event loop, editor hand-off
   git.rs        base and merge-base detection, changed-file list, viewed-mark persistence
@@ -58,3 +70,4 @@ src/
   app.rs        state, file tree, navigation, input handling
   ui.rs         rendering
 ```
+

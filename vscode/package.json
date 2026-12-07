@@ -1,0 +1,214 @@
+{
+  "name": "git-review",
+  "displayName": "Git Review",
+  "description": "Review everything a branch changes vs its base: commits + staged + unstaged + untracked, with a native tree view and diff editor.",
+  "version": "0.1.0",
+  "license": "MIT",
+  "publisher": "huytd",
+  "author": {
+    "name": "Huy Tran",
+    "email": "hey@huy.rocks"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/huytd/git-review.git"
+  },
+  "homepage": "https://github.com/huytd/git-review",
+  "bugs": {
+    "url": "https://github.com/huytd/git-review/issues"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "SCM",
+    "Visualization"
+  ],
+  "keywords": [
+    "git",
+    "diff",
+    "review",
+    "branch",
+    "merge-base",
+    "pull request",
+    "code review"
+  ],
+  "main": "./dist/extension.js",
+  "icon": "media/icon.png",
+  "scripts": {
+    "build": "node esbuild.js",
+    "check": "tsc --noEmit",
+    "watch": "node esbuild.js --watch",
+    "package": "npm run check && npm run build && npx --yes @vscode/vsce package"
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "git-review",
+          "title": "Git Review",
+          "icon": "media/review.svg"
+        }
+      ]
+    },
+    "views": {
+      "git-review": [
+        {
+          "id": "gitReview.changes",
+          "name": "Branch Changes"
+        },
+        {
+          "id": "gitReview.commits",
+          "name": "Branch Commits"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "git-review.refresh",
+        "title": "Refresh",
+        "icon": "$(refresh)",
+        "category": "Git Review"
+      },
+      {
+        "command": "git-review.setBase",
+        "title": "Set Base Branch…",
+        "icon": "$(git-compare)",
+        "category": "Git Review"
+      },
+      {
+        "command": "git-review.openDiff",
+        "title": "Open Diff vs Base",
+        "category": "Git Review"
+      },
+      {
+        "command": "git-review.openFile",
+        "title": "Open File",
+        "category": "Git Review"
+      },
+      {
+        "command": "git-review.markViewed",
+        "title": "Mark as Viewed",
+        "icon": "$(pass-filled)",
+        "category": "Git Review"
+      },
+      {
+        "command": "git-review.markUnviewed",
+        "title": "Mark as Unviewed",
+        "icon": "$(pass)",
+        "category": "Git Review"
+      },
+      {
+        "command": "git-review.nextUnviewed",
+        "title": "Next Unviewed File",
+        "icon": "$(arrow-right)",
+        "category": "Git Review"
+      },
+      {
+        "command": "git-review.prevUnviewed",
+        "title": "Previous Unviewed File",
+        "icon": "$(arrow-left)",
+        "category": "Git Review"
+      },
+      {
+        "command": "git-review.copyPath",
+        "title": "Copy Path",
+        "category": "Git Review"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "git-review.refresh",
+          "when": "view == gitReview.changes || view == gitReview.commits",
+          "group": "navigation"
+        },
+        {
+          "command": "git-review.nextUnviewed",
+          "when": "view == gitReview.changes",
+          "group": "navigation"
+        },
+        {
+          "command": "git-review.prevUnviewed",
+          "when": "view == gitReview.changes",
+          "group": "navigation"
+        },
+        {
+          "command": "git-review.setBase",
+          "when": "view == gitReview.changes || view == gitReview.commits",
+          "group": "1_gitreview"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "git-review.openDiff",
+          "when": "viewItem =~ /gitReview\\.(file|commitFile)/",
+          "group": "1_review"
+        },
+        {
+          "command": "git-review.openFile",
+          "when": "viewItem =~ /gitReview\\.(file|commitFile)/",
+          "group": "1_review"
+        },
+        {
+          "command": "git-review.markViewed",
+          "when": "viewItem =~ /gitReview\\.file/ && viewItem !~ /viewed/",
+          "group": "2_view"
+        },
+        {
+          "command": "git-review.markUnviewed",
+          "when": "viewItem =~ /gitReview\\.file\\.viewed/",
+          "group": "2_view"
+        },
+        {
+          "command": "git-review.copyPath",
+          "when": "viewItem =~ /gitReview\\.(file|commitFile)/",
+          "group": "9_cutcopypaste"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "git-review.openDiff",
+          "when": "false"
+        },
+        {
+          "command": "git-review.openFile",
+          "when": "false"
+        },
+        {
+          "command": "git-review.markViewed",
+          "when": "false"
+        },
+        {
+          "command": "git-review.markUnviewed",
+          "when": "false"
+        },
+        {
+          "command": "git-review.copyPath",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Git Review",
+      "properties": {
+        "gitReview.base": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Base ref to compare against (e.g. `master`, `origin/develop`). Leave empty to auto-detect: master, main, origin/master, origin/main, origin/HEAD."
+        },
+        "gitReview.autoRefresh": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Poll git and refresh the tree automatically when the repository changes."
+        }
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/vscode": "^1.90.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.6.0"
+  }
+}
